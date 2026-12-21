@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Do not print unchanged indicator output again after reconnecting to niri.
+
 ## [1.1.1] - 2026-11-09
 
 ### Added

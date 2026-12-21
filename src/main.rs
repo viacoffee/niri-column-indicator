@@ -76,7 +76,9 @@ struct State {
 }
 
 impl State {
-    /// Applies `event` and reports whether the state changed.
+    /// Applies `event` and returns `false` only if no stored field changed.
+    /// The main loop skips rendering after `false`, so a missed change is never printed.
+    /// A window snapshot always returns `true`.
     fn apply(&mut self, event: Event) -> bool {
         match event {
             Event::WindowsChanged { windows } => {
@@ -139,7 +141,6 @@ impl State {
     }
 }
 
-/// Stores `value` in `slot` and reports whether it differed.
 fn set<T: PartialEq>(slot: &mut T, value: T) -> bool {
     let changed = *slot != value;
     *slot = value;
@@ -147,11 +148,13 @@ fn set<T: PartialEq>(slot: &mut T, value: T) -> bool {
 }
 
 fn render(config: &Config, state: &State) -> String {
-    let mut columns: Vec<usize> = state
-        .windows
-        .values()
-        .filter_map(|window| state.visible_column(window))
-        .collect();
+    let mut columns = Vec::with_capacity(state.windows.len());
+    columns.extend(
+        state
+            .windows
+            .values()
+            .filter_map(|window| state.visible_column(window)),
+    );
     columns.sort_unstable();
     columns.dedup();
     if config.hide_single && columns.len() <= 1 {
@@ -162,10 +165,12 @@ fn render(config: &Config, state: &State) -> String {
         .focused_window
         .and_then(|id| state.windows.get(&id))
         .and_then(|window| state.visible_column(window));
-    let mut text = String::new();
+    let separator = config.separator();
+    let indicator_len = config.active.len().max(config.inactive.len());
+    let mut text = String::with_capacity(columns.len() * (indicator_len + separator.len()));
     for (index, &column) in columns.iter().enumerate() {
         if index > 0 {
-            text.push_str(config.separator());
+            text.push_str(separator);
         }
         text.push_str(if Some(column) == active {
             &config.active
@@ -261,7 +266,6 @@ mod tests {
         }
     }
 
-    /// State after niri reports `windows`, with workspace 1 focused.
     fn state(windows: Vec<IpcWindow>) -> State {
         let mut state = State::default();
         state.apply(Event::WorkspaceActivated {
@@ -336,6 +340,38 @@ mod tests {
         }));
         assert!(!state.apply(Event::WindowFocusChanged { id: Some(1) }));
         assert!(state.apply(Event::WindowFocusChanged { id: None }));
+
+        let layout = |column| window(1, 1, column, false).layout;
+        assert!(!state.apply(Event::WindowLayoutsChanged {
+            changes: vec![(1, layout(2)), (9, layout(1))],
+        }));
+        assert!(state.apply(Event::WindowLayoutsChanged {
+            changes: vec![(1, layout(3))],
+        }));
+
+        let workspaces = |focused| {
+            [1, 2]
+                .map(|id| niri_ipc::Workspace {
+                    id,
+                    idx: id as u8,
+                    name: None,
+                    output: None,
+                    is_urgent: false,
+                    is_active: id == focused,
+                    is_focused: id == focused,
+                    active_window_id: None,
+                })
+                .to_vec()
+        };
+        assert!(!state.apply(Event::WorkspacesChanged {
+            workspaces: workspaces(1),
+        }));
+        assert!(state.apply(Event::WorkspacesChanged {
+            workspaces: workspaces(2),
+        }));
+
+        assert!(!state.apply(Event::WindowClosed { id: 9 }));
+        assert!(state.apply(Event::WindowClosed { id: 1 }));
     }
 
     #[test]
@@ -343,9 +379,9 @@ mod tests {
         let mut state = state(vec![window(1, 1, 1, true)]);
         assert_eq!(render(&config(), &state), "x");
 
-        state.apply(Event::WindowOpenedOrChanged {
+        assert!(state.apply(Event::WindowOpenedOrChanged {
             window: window(1, 1, 1, false),
-        });
+        }));
         assert_eq!(render(&config(), &state), "o");
     }
 
@@ -353,14 +389,14 @@ mod tests {
     fn unfocused_window_update_preserves_another_windows_focus() {
         let mut state = state(vec![window(1, 1, 1, true), window(2, 1, 2, false)]);
 
-        state.apply(Event::WindowOpenedOrChanged {
+        assert!(!state.apply(Event::WindowOpenedOrChanged {
             window: window(2, 1, 2, false),
-        });
+        }));
         assert_eq!(render(&config(), &state), "x o");
 
-        state.apply(Event::WindowOpenedOrChanged {
+        assert!(state.apply(Event::WindowOpenedOrChanged {
             window: window(2, 1, 2, true),
-        });
+        }));
         assert_eq!(render(&config(), &state), "o x");
     }
 }
