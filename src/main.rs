@@ -41,11 +41,30 @@ struct Config {
     output: OutputFormat,
 }
 
-#[derive(Default, PartialEq, Eq)]
+impl Config {
+    fn separator(&self) -> &str {
+        self.separator.as_deref().unwrap_or(match self.layout {
+            Layout::Horizontal => " ",
+            Layout::Vertical => "\n",
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
 struct Window {
     workspace: Option<u64>,
     floating: bool,
     position: Option<(usize, usize)>,
+}
+
+impl From<&IpcWindow> for Window {
+    fn from(window: &IpcWindow) -> Self {
+        Self {
+            workspace: window.workspace_id,
+            floating: window.is_floating,
+            position: window.layout.pos_in_scrolling_layout,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -56,172 +75,99 @@ struct State {
     have_windows: bool,
 }
 
-fn is_visible(window: &Window, focused_workspace: Option<u64>) -> bool {
-    focused_workspace.is_some_and(|id| {
-        window.workspace == Some(id) && !window.floating && window.position.is_some()
-    })
-}
-
-fn update_window(window: &IpcWindow, state: &mut State) -> bool {
-    let current = Window {
-        workspace: window.workspace_id,
-        floating: window.is_floating,
-        position: window.layout.pos_in_scrolling_layout,
-    };
-    let was_visible = state
-        .windows
-        .get(&window.id)
-        .is_some_and(|old| is_visible(old, state.focused_workspace));
-    let changed = state.windows.get(&window.id) != Some(&current);
-    let focused_window = if window.is_focused {
-        Some(window.id)
-    } else if state.focused_window == Some(window.id) {
-        None
-    } else {
-        state.focused_window
-    };
-    let focus_changed = state.focused_window != focused_window;
-    state.focused_window = focused_window;
-    let is_visible = is_visible(&current, state.focused_workspace);
-    state.windows.insert(window.id, current);
-
-    focus_changed || (changed && (was_visible || is_visible))
-}
-
-#[inline(always)]
-fn handle_event(event: Event, state: &mut State) -> bool {
-    match event {
-        Event::WindowsChanged { windows } => {
-            state.windows.clear();
-            state.focused_window = None;
-            state.have_windows = true;
-            for window in &windows {
-                update_window(window, state);
-            }
-            true
-        }
-        Event::WindowOpenedOrChanged { window } => update_window(&window, state),
-        Event::WindowClosed { id } => {
-            let was_visible = state
-                .windows
-                .get(&id)
-                .is_some_and(|window| is_visible(window, state.focused_workspace));
-            state.windows.remove(&id);
-            if state.focused_window == Some(id) {
-                state.focused_window = None;
-                true
-            } else {
-                was_visible
-            }
-        }
-        Event::WindowFocusChanged { id } => {
-            if state.focused_window == id {
-                false
-            } else {
-                state.focused_window = id;
-                true
-            }
-        }
-        Event::WindowLayoutsChanged { changes } => {
-            let mut changed = false;
-            for (id, layout) in changes {
-                if let Some(window) = state.windows.get_mut(&id) {
-                    let was_visible = is_visible(window, state.focused_workspace);
-                    let position = layout.pos_in_scrolling_layout;
-                    let layout_changed = window.position != position;
-                    window.position = position;
-                    changed |= layout_changed
-                        && (was_visible || is_visible(window, state.focused_workspace));
+impl State {
+    /// Applies `event` and reports whether the state changed.
+    fn apply(&mut self, event: Event) -> bool {
+        match event {
+            Event::WindowsChanged { windows } => {
+                self.windows.clear();
+                self.focused_window = None;
+                self.have_windows = true;
+                for window in &windows {
+                    self.upsert_window(window);
                 }
-            }
-            changed
-        }
-        Event::WorkspacesChanged { workspaces } => {
-            let focused_workspace = workspaces
-                .iter()
-                .find(|workspace| workspace.is_focused)
-                .map(|workspace| workspace.id);
-            if state.focused_workspace == focused_workspace {
-                false
-            } else {
-                state.focused_workspace = focused_workspace;
                 true
             }
-        }
-        Event::WorkspaceActivated { id, focused } if focused => {
-            if state.focused_workspace == Some(id) {
-                false
-            } else {
-                state.focused_workspace = Some(id);
-                true
+            Event::WindowOpenedOrChanged { window } => self.upsert_window(&window),
+            Event::WindowClosed { id } => {
+                let removed = self.windows.remove(&id).is_some();
+                let focused = self.focused_window.filter(|&focused| focused != id);
+                set(&mut self.focused_window, focused) || removed
             }
+            Event::WindowFocusChanged { id } => set(&mut self.focused_window, id),
+            Event::WindowLayoutsChanged { changes } => {
+                let mut changed = false;
+                for (id, layout) in changes {
+                    if let Some(window) = self.windows.get_mut(&id) {
+                        changed |= set(&mut window.position, layout.pos_in_scrolling_layout);
+                    }
+                }
+                changed
+            }
+            Event::WorkspacesChanged { workspaces } => {
+                let focused = workspaces
+                    .iter()
+                    .find(|workspace| workspace.is_focused)
+                    .map(|workspace| workspace.id);
+                set(&mut self.focused_workspace, focused)
+            }
+            Event::WorkspaceActivated { id, focused: true } => {
+                set(&mut self.focused_workspace, Some(id))
+            }
+            _ => false,
         }
-        _ => false,
     }
+
+    fn upsert_window(&mut self, window: &IpcWindow) -> bool {
+        let focused = if window.is_focused {
+            Some(window.id)
+        } else {
+            self.focused_window.filter(|&id| id != window.id)
+        };
+        let current = Window::from(window);
+        let window_changed = self.windows.insert(window.id, current) != Some(current);
+        set(&mut self.focused_window, focused) || window_changed
+    }
+
+    /// The window's column, if it is tiled on the focused workspace.
+    fn visible_column(&self, window: &Window) -> Option<usize> {
+        let (column, _) = window.position?;
+        let on_focused_workspace = self
+            .focused_workspace
+            .is_some_and(|id| window.workspace == Some(id));
+        (on_focused_workspace && !window.floating).then_some(column)
+    }
+}
+
+/// Stores `value` in `slot` and reports whether it differed.
+fn set<T: PartialEq>(slot: &mut T, value: T) -> bool {
+    let changed = *slot != value;
+    *slot = value;
+    changed
 }
 
 fn render(config: &Config, state: &State) -> String {
-    if state.windows.is_empty() {
-        return String::new();
-    }
-    // Keep ordinary column indices on the stack without allocating per column.
-    // Sparse or unusually large indices still work through the overflow list.
-    let mut bits = [0u64; 16];
-    let mut columns = Vec::new();
-    let active_column = state
-        .focused_window
-        .and_then(|id| state.windows.get(&id))
-        .filter(|window| is_visible(window, state.focused_workspace))
-        .and_then(|window| window.position.map(|(column, _)| column));
-
-    for window in state.windows.values() {
-        let Some((column, _)) = window.position else {
-            continue;
-        };
-        if !is_visible(window, state.focused_workspace) {
-            continue;
-        }
-
-        if column < bits.len() * 64 {
-            bits[column / 64] |= 1 << (column % 64);
-        } else {
-            columns.push(column);
-        }
-    }
+    let mut columns: Vec<usize> = state
+        .windows
+        .values()
+        .filter_map(|window| state.visible_column(window))
+        .collect();
     columns.sort_unstable();
     columns.dedup();
-
-    let column_count = bits
-        .iter()
-        .map(|word| word.count_ones() as usize)
-        .sum::<usize>()
-        + columns.len();
-    if config.hide_single && column_count <= 1 {
+    if config.hide_single && columns.len() <= 1 {
         return String::new();
     }
 
-    let separator = config.separator.as_deref().unwrap_or(match config.layout {
-        Layout::Horizontal => " ",
-        Layout::Vertical => "\n",
-    });
-    let mut text = String::with_capacity(
-        column_count * (config.active.len().max(config.inactive.len()) + separator.len()),
-    );
-    let small_columns = bits.into_iter().enumerate().flat_map(|(index, mut word)| {
-        std::iter::from_fn(move || {
-            if word == 0 {
-                return None;
-            }
-            let bit = word.trailing_zeros() as usize;
-            word &= word - 1;
-            Some(index * 64 + bit)
-        })
-    });
-    for (index, column) in small_columns.chain(columns).enumerate() {
+    let active = state
+        .focused_window
+        .and_then(|id| state.windows.get(&id))
+        .and_then(|window| state.visible_column(window));
+    let mut text = String::new();
+    for (index, &column) in columns.iter().enumerate() {
         if index > 0 {
-            text.push_str(separator);
+            text.push_str(config.separator());
         }
-        text.push_str(if Some(column) == active_column {
+        text.push_str(if Some(column) == active {
             &config.active
         } else {
             &config.inactive
@@ -230,30 +176,17 @@ fn render(config: &Config, state: &State) -> String {
     text
 }
 
-fn emit(
-    config: &Config,
-    state: &State,
-    previous: &mut Option<String>,
-    force: bool,
-) -> io::Result<()> {
-    let text = render(config, state);
-    if !force && previous.as_ref() == Some(&text) {
-        return Ok(());
-    }
-
-    let stdout = io::stdout();
-    let mut stdout = stdout.lock();
+fn write(config: &Config, text: &str) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
     match config.output {
         OutputFormat::Json => writeln!(
             stdout,
             "{{\"text\":{}}}",
-            serde_json::to_string(&text).map_err(io::Error::other)?
+            serde_json::to_string(text).map_err(io::Error::other)?
         )?,
         OutputFormat::Plain => writeln!(stdout, "{text}")?,
     }
-    stdout.flush()?;
-    *previous = Some(text);
-    Ok(())
+    stdout.flush()
 }
 
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
@@ -269,22 +202,23 @@ fn connect_event_stream() -> Option<Socket> {
 
 fn main() {
     let config = Config::parse();
-    let mut previous = None;
+    let mut shown = None;
 
     loop {
-        let Some(socket) = connect_event_stream() else {
-            thread::sleep(RECONNECT_DELAY);
-            continue;
-        };
-        let mut state = State::default();
-        let mut first = true;
-        let mut read_event = socket.read_events();
-        while let Ok(event) = read_event() {
-            if handle_event(event, &mut state) && state.have_windows {
-                if emit(&config, &state, &mut previous, first).is_err() {
-                    return;
+        if let Some(socket) = connect_event_stream() {
+            let mut state = State::default();
+            let mut read_event = socket.read_events();
+            while let Ok(event) = read_event() {
+                if !state.apply(event) || !state.have_windows {
+                    continue;
                 }
-                first = false;
+                let text = render(&config, &state);
+                if shown.as_ref() != Some(&text) {
+                    if write(&config, &text).is_err() {
+                        return;
+                    }
+                    shown = Some(text);
+                }
             }
         }
         thread::sleep(RECONNECT_DELAY);
@@ -306,18 +240,18 @@ mod tests {
         }
     }
 
-    fn ipc_window(id: u64, is_focused: bool) -> IpcWindow {
+    fn window(id: u64, workspace: u64, column: usize, focused: bool) -> IpcWindow {
         IpcWindow {
             id,
             title: None,
             app_id: None,
             pid: None,
-            workspace_id: Some(1),
-            is_focused,
+            workspace_id: Some(workspace),
+            is_focused: focused,
             is_floating: false,
             is_urgent: false,
             layout: niri_ipc::WindowLayout {
-                pos_in_scrolling_layout: Some((1, 1)),
+                pos_in_scrolling_layout: Some((column, 1)),
                 tile_size: (0.0, 0.0),
                 window_size: (0, 0),
                 tile_pos_in_workspace_view: None,
@@ -327,246 +261,106 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bitset_renderer_matches_tree_renderer() {
-        let mut state = State {
-            focused_workspace: Some(1),
-            ..State::default()
-        };
-        let positions = [0, 1, 63, 64, 255, 256, 1023, 1024, usize::MAX];
-        for id in 0..90u64 {
-            state.windows.insert(
-                id,
-                Window {
-                    workspace: Some(if id % 7 == 0 { 2 } else { 1 }),
-                    floating: id % 11 == 0,
-                    position: (id % 13 != 0)
-                        .then_some((positions[id as usize % positions.len()], 0)),
-                },
-            );
-        }
-        for focus in (0..91).map(Some).chain([None]) {
-            state.focused_window = focus;
-            for hide_single in [false, true] {
-                for layout in [Layout::Horizontal, Layout::Vertical] {
-                    let mut config = config();
-                    config.hide_single = hide_single;
-                    config.layout = layout;
-                    let mut columns = std::collections::BTreeMap::new();
-                    for (&id, window) in &state.windows {
-                        if is_visible(window, state.focused_workspace) {
-                            let column = window.position.unwrap().0;
-                            let active = Some(id) == focus;
-                            columns
-                                .entry(column)
-                                .and_modify(|value| *value |= active)
-                                .or_insert(active);
-                        }
-                    }
-                    let expected = if hide_single && columns.len() <= 1 {
-                        String::new()
-                    } else {
-                        columns
-                            .into_values()
-                            .map(|active| {
-                                if active {
-                                    config.active.as_str()
-                                } else {
-                                    config.inactive.as_str()
-                                }
-                            })
-                            .collect::<Vec<_>>()
-                            .join(match layout {
-                                Layout::Horizontal => " ",
-                                Layout::Vertical => "\n",
-                            })
-                    };
-                    assert_eq!(render(&config, &state), expected);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn window_update_clears_focus_when_the_focused_window_loses_focus() {
-        let mut state = State {
-            focused_workspace: Some(1),
-            ..State::default()
-        };
-        assert!(handle_event(
-            Event::WindowsChanged {
-                windows: vec![ipc_window(1, true)],
-            },
-            &mut state,
-        ));
-        assert_eq!(render(&config(), &state), "x");
-
-        assert!(handle_event(
-            Event::WindowOpenedOrChanged {
-                window: ipc_window(1, false),
-            },
-            &mut state,
-        ));
-        assert_eq!(state.focused_window, None);
-        assert_eq!(render(&config(), &state), "o");
-        assert!(!handle_event(
-            Event::WindowOpenedOrChanged {
-                window: ipc_window(1, false),
-            },
-            &mut state,
-        ));
-    }
-
-    #[test]
-    fn unfocused_window_update_preserves_another_windows_focus() {
+    /// State after niri reports `windows`, with workspace 1 focused.
+    fn state(windows: Vec<IpcWindow>) -> State {
         let mut state = State::default();
-        handle_event(
-            Event::WindowsChanged {
-                windows: vec![ipc_window(1, true), ipc_window(2, false)],
-            },
-            &mut state,
-        );
-
-        assert!(!handle_event(
-            Event::WindowOpenedOrChanged {
-                window: ipc_window(2, false),
-            },
-            &mut state,
-        ));
-        assert_eq!(state.focused_window, Some(1));
-
-        assert!(handle_event(
-            Event::WindowOpenedOrChanged {
-                window: ipc_window(2, true),
-            },
-            &mut state,
-        ));
-        assert_eq!(state.focused_window, Some(2));
+        state.apply(Event::WorkspaceActivated {
+            id: 1,
+            focused: true,
+        });
+        state.apply(Event::WindowsChanged { windows });
+        state
     }
 
     #[test]
     fn renders_one_sorted_indicator_per_column() {
-        let state = State {
-            windows: HashMap::from([
-                (
-                    1,
-                    Window {
-                        workspace: Some(1),
-                        floating: false,
-                        position: Some((2, 0)),
-                    },
-                ),
-                (
-                    2,
-                    Window {
-                        workspace: Some(1),
-                        floating: false,
-                        position: Some((0, 0)),
-                    },
-                ),
-                (
-                    3,
-                    Window {
-                        workspace: Some(1),
-                        floating: false,
-                        position: Some((2, 1)),
-                    },
-                ),
-                (
-                    4,
-                    Window {
-                        workspace: Some(2),
-                        floating: false,
-                        position: Some((1, 0)),
-                    },
-                ),
-            ]),
-            focused_window: Some(3),
-            focused_workspace: Some(1),
-            have_windows: true,
-        };
+        let state = state(vec![
+            window(1, 1, 3, false),
+            window(2, 1, 1, false),
+            window(3, 1, 3, true),
+            window(4, 2, 2, false),
+        ]);
         assert_eq!(render(&config(), &state), "o x");
     }
 
     #[test]
-    fn uses_a_custom_separator() {
-        let mut config = config();
-        config.separator = Some(" | ".into());
-        let state = State {
-            windows: HashMap::from([
-                (
-                    1,
-                    Window {
-                        workspace: Some(1),
-                        floating: false,
-                        position: Some((0, 0)),
-                    },
-                ),
-                (
-                    2,
-                    Window {
-                        workspace: Some(1),
-                        floating: false,
-                        position: Some((1, 0)),
-                    },
-                ),
-            ]),
-            focused_window: Some(1),
-            focused_workspace: Some(1),
-            have_windows: true,
-        };
+    fn ignores_floating_and_unpositioned_windows() {
+        let mut floating = window(2, 1, 2, false);
+        floating.is_floating = true;
+        let mut unpositioned = window(3, 1, 3, false);
+        unpositioned.layout.pos_in_scrolling_layout = None;
+        let state = state(vec![window(1, 1, 1, true), floating, unpositioned]);
+        assert_eq!(render(&config(), &state), "x");
+    }
 
+    #[test]
+    fn uses_a_custom_separator() {
+        let config = Config {
+            separator: Some(" | ".into()),
+            ..config()
+        };
+        let state = state(vec![window(1, 1, 1, true), window(2, 1, 2, false)]);
         assert_eq!(render(&config, &state), "x | o");
     }
 
     #[test]
     fn uses_a_newline_separator_for_vertical_layout() {
-        let mut config = config();
-        config.layout = Layout::Vertical;
-        let state = State {
-            windows: HashMap::from([
-                (
-                    1,
-                    Window {
-                        workspace: Some(1),
-                        floating: false,
-                        position: Some((0, 0)),
-                    },
-                ),
-                (
-                    2,
-                    Window {
-                        workspace: Some(1),
-                        floating: false,
-                        position: Some((1, 0)),
-                    },
-                ),
-            ]),
-            focused_window: Some(1),
-            focused_workspace: Some(1),
-            have_windows: true,
+        let config = Config {
+            layout: Layout::Vertical,
+            ..config()
         };
-
+        let state = state(vec![window(1, 1, 1, true), window(2, 1, 2, false)]);
         assert_eq!(render(&config, &state), "x\no");
     }
 
     #[test]
-    fn hides_a_single_column_when_configured() {
-        let mut config = config();
-        config.hide_single = true;
-        let state = State {
-            windows: HashMap::from([(
-                1,
-                Window {
-                    workspace: Some(1),
-                    floating: false,
-                    position: Some((0, 0)),
-                },
-            )]),
-            focused_window: Some(1),
-            focused_workspace: Some(1),
-            have_windows: true,
+    fn hides_only_a_single_column_when_configured() {
+        let config = Config {
+            hide_single: true,
+            ..config()
         };
-        assert_eq!(render(&config, &state), "");
+        let one = state(vec![window(1, 1, 1, true)]);
+        assert_eq!(render(&config, &one), "");
+        let two = state(vec![window(1, 1, 1, true), window(2, 1, 2, false)]);
+        assert_eq!(render(&config, &two), "x o");
+    }
+
+    #[test]
+    fn reports_whether_an_event_changed_the_state() {
+        let mut state = state(vec![window(1, 1, 1, true)]);
+        let mut retitled = window(1, 1, 1, true);
+        retitled.title = Some("new title".into());
+        assert!(!state.apply(Event::WindowOpenedOrChanged { window: retitled }));
+        assert!(state.apply(Event::WindowOpenedOrChanged {
+            window: window(1, 1, 2, true),
+        }));
+        assert!(!state.apply(Event::WindowFocusChanged { id: Some(1) }));
+        assert!(state.apply(Event::WindowFocusChanged { id: None }));
+    }
+
+    #[test]
+    fn window_update_clears_focus_when_the_focused_window_loses_focus() {
+        let mut state = state(vec![window(1, 1, 1, true)]);
+        assert_eq!(render(&config(), &state), "x");
+
+        state.apply(Event::WindowOpenedOrChanged {
+            window: window(1, 1, 1, false),
+        });
+        assert_eq!(render(&config(), &state), "o");
+    }
+
+    #[test]
+    fn unfocused_window_update_preserves_another_windows_focus() {
+        let mut state = state(vec![window(1, 1, 1, true), window(2, 1, 2, false)]);
+
+        state.apply(Event::WindowOpenedOrChanged {
+            window: window(2, 1, 2, false),
+        });
+        assert_eq!(render(&config(), &state), "x o");
+
+        state.apply(Event::WindowOpenedOrChanged {
+            window: window(2, 1, 2, true),
+        });
+        assert_eq!(render(&config(), &state), "o x");
     }
 }
